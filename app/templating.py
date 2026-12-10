@@ -32,6 +32,12 @@ def formato_fecha_hora(iso: str) -> str:
 
 
 def formato_fecha(iso: str) -> str:
+    # Con hora (cobrado_en, abierto_en…) se pasa a hora Bolivia: una venta de las
+    # 20:31 del 9 está guardada como 00:31 del 10 en UTC.
+    try:
+        return _a_hora_bolivia(iso).strftime("%d/%m/%Y")
+    except ValueError:
+        pass
     y, m, d = str(iso).split("-")[:3]
     d = d[:2]
     return f"{d}/{m}/{y}"
