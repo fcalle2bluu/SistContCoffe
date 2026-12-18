@@ -6,10 +6,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.db import close_pool, init_pool
+from app.db import close_pool, init_pool, pool
 from app.deps import RedirectTo
 from app.informe import router as informe_router
 from app.routers import (
@@ -58,6 +58,19 @@ async def _no_cache_dashboard(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         response.headers["Pragma"] = "no-cache"
     return response
+
+
+@app.api_route("/health", methods=["GET", "HEAD"], include_in_schema=False)
+async def health():
+    """Para UptimeRobot: lo visita cada 5 min y así Render (plan gratuito) no
+    duerme la instancia. Acepta HEAD porque algunos monitores lo usan (la
+    raíz "/" responde 405 a HEAD). También comprueba la conexión a la DB."""
+    try:
+        async with pool().acquire() as conn:
+            await conn.fetchval("SELECT 1")
+    except Exception:
+        return JSONResponse({"status": "error", "db": "sin conexión"}, status_code=503)
+    return {"status": "ok", "db": "ok"}
 
 
 @app.exception_handler(RedirectTo)
