@@ -71,11 +71,44 @@ struct Pedido {
     items: Vec<Item>,
 }
 
-enum UserEvent {
-    Datos(Result<Vec<Pedido>, String>),
+struct Mostrada {
+    mesa: String,
+    orden_id: i64,
+    items: Vec<Item>,
 }
 
-fn parsear(v: &serde_json::Value) -> Vec<Pedido> {
+struct Datos {
+    pedidos: Vec<Pedido>,
+    mostrada: Option<Mostrada>,
+}
+
+enum UserEvent {
+    Datos(Result<Datos, String>),
+}
+
+fn parsear_items(v: &serde_json::Value) -> Vec<Item> {
+    v.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .map(|i| Item {
+            nombre: i["nombre"].as_str().unwrap_or("").to_string(),
+            cantidad: i["cantidad"].as_f64().unwrap_or(1.0),
+            cocina: i["cocina"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+fn parsear(v: &serde_json::Value) -> Datos {
+    let mostrada = v["mostrada"].as_object().map(|_| Mostrada {
+        mesa: v["mostrada"]["mesa"].as_str().unwrap_or("").to_string(),
+        orden_id: v["mostrada"]["orden_id"].as_i64().unwrap_or(0),
+        items: parsear_items(&v["mostrada"]["items"]),
+    });
+    Datos { pedidos: parsear_pedidos(&v["pedidos"]), mostrada }
+}
+
+fn parsear_pedidos(v: &serde_json::Value) -> Vec<Pedido> {
     let mut out = Vec::new();
     for p in v.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
         out.push(Pedido {
@@ -99,7 +132,7 @@ fn parsear(v: &serde_json::Value) -> Vec<Pedido> {
     out
 }
 
-fn consultar(agent: &ureq::Agent, url: &str, token: &str) -> Result<Vec<Pedido>, String> {
+fn consultar(agent: &ureq::Agent, url: &str, token: &str) -> Result<Datos, String> {
     let resp = agent
         .get(&format!("{}/api/cocina/pantalla", url.trim_end_matches('/')))
         .set("X-Cocina-Token", token)
@@ -324,6 +357,42 @@ fn dibujar_comandas(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, pedido
     cv.texto(buf, w, h, w as f32 - tw - 24.0 * s, 18.0 * s, &txt, 26.0 * s, col, true);
 }
 
+fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mostrada, estado: &str) {
+    buf.fill(0x101010);
+    let s = (h as f32 / 800.0).max(0.6);
+    let cab = 110.0 * s;
+    rect(buf, w, h, 0.0, 0.0, w as f32, cab, 0x2E7D32);
+    let mesa = if !m.mesa.is_empty() && m.mesa.chars().all(|c| c.is_ascii_digit()) {
+        format!("MESA {}", m.mesa)
+    } else if m.mesa.is_empty() {
+        "COMANDA".to_string()
+    } else {
+        m.mesa.to_uppercase()
+    };
+    cv.texto(buf, w, h, 30.0 * s, 14.0 * s, &mesa, 72.0 * s, 0xFFFFFF, true);
+    if m.orden_id > 0 {
+        let t = format!("#{}", m.orden_id);
+        let tw = cv.ancho(&t, 36.0 * s, false);
+        cv.texto(buf, w, h, w as f32 - tw - 30.0 * s, 36.0 * s, &t, 36.0 * s, 0xFFFFFF, false);
+    }
+    // El tamaño del texto se ajusta para que quepan todas las líneas.
+    let n = m.items.len().max(1) as f32;
+    let disp = h as f32 - cab - 40.0 * s;
+    let size = (72.0 * s).min(disp / (n * 1.35));
+    let linea = size * 1.35;
+    for (i, it) in m.items.iter().enumerate() {
+        let y = cab + 24.0 * s + i as f32 * linea;
+        let q = format!("{} x", cant_txt(it.cantidad));
+        let qw = cv.texto(buf, w, h, 30.0 * s, y, &q, size, 0xFFD54F, true);
+        let x = 30.0 * s + qw.max(size * 1.9) + size * 0.3;
+        let nombre = cv.recortar(&it.nombre, w as f32 - x - 30.0 * s, size, true);
+        cv.texto(buf, w, h, x, y, &nombre, size, 0xFFFFFF, it.cocina);
+    }
+    if !estado.is_empty() {
+        cv.texto(buf, w, h, 30.0 * s, h as f32 - 34.0 * s, estado, 22.0 * s, 0xFF5252, true);
+    }
+}
+
 // -------------------------------------------------------------- selección
 struct Pantalla {
     etiqueta: String,
@@ -367,6 +436,7 @@ struct App {
     etiquetas: Vec<Pantalla>,
     mouse: (f64, f64),
     pedidos: Vec<Pedido>,
+    mostrada: Option<Mostrada>,
     recibido: Instant,
     estado: String,
     vistos: HashSet<i64>,
@@ -441,6 +511,9 @@ impl App {
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         let (w, h) = (sz.width as usize, sz.height as usize);
         match self.modo {
+            Modo::Comandas if self.mostrada.is_some() => {
+                dibujar_mostrada(&mut self.canvas, &mut buffer, w, h, self.mostrada.as_ref().unwrap(), &self.estado)
+            }
             Modo::Comandas => dibujar_comandas(&mut self.canvas, &mut buffer, w, h, &self.pedidos, self.recibido, &self.estado),
             Modo::Seleccion => {
                 let s = win.scale_factor() as f32;
@@ -494,13 +567,21 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         let UserEvent::Datos(r) = ev;
         match r {
-            Ok(p) => {
+            Ok(d) => {
+                let p = d.pedidos;
                 let nueva = p.iter().any(|x| x.pendiente && !self.vistos.contains(&x.id));
-                if nueva && self.inicializado {
+                // Suena al aparecer una comanda mostrada o cuando cambia por otra cuenta.
+                let nueva_mostrada = match (&d.mostrada, &self.mostrada) {
+                    (Some(_), None) => true,
+                    (Some(a), Some(b)) => a.orden_id != b.orden_id,
+                    _ => false,
+                };
+                if (nueva || nueva_mostrada) && self.inicializado {
                     alarma();
                 }
                 self.vistos.extend(p.iter().map(|x| x.id));
                 self.inicializado = true;
+                self.mostrada = d.mostrada;
                 self.pedidos = p;
                 self.recibido = Instant::now();
                 self.estado.clear();
@@ -578,6 +659,7 @@ fn main() {
         etiquetas: Vec::new(),
         mouse: (0.0, 0.0),
         pedidos: Vec::new(),
+        mostrada: None,
         recibido: Instant::now(),
         estado: String::new(),
         vistos: HashSet::new(),

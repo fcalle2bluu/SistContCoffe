@@ -499,6 +499,7 @@
           <div class="order-actions">
             <button type="submit" name="accion" value="cobrar" class="btn btn-primary">Cobrar</button>
             <button type="submit" name="accion" value="pendiente" class="btn btn-outline">Guardar cuenta pendiente</button>
+            <button type="button" id="btn-mostrar-pantalla" class="btn btn-outline" title="Mostrar este pedido en la segunda pantalla (se va actualizando mientras lo armas)">Mostrar en pantalla</button>
           </div>
 
           {% if error %}<p class="error-box">{{ error }}</p>{% endif %}
@@ -568,7 +569,7 @@
             </td>
           </tr>
           {% else %}
-          <tr>
+          <tr class="fila-mostrable" data-orden-id="{{ o.id }}" title="Clic para mostrar en la segunda pantalla">
             <td class="strong">{{ o.mesa }}</td>
             <td class="text-right mono">Bs {{ "%.2f"|format(o.total) }}</td>
             <td class="small">{{ o.responsable }}</td>
@@ -965,6 +966,51 @@
     cambioOut.textContent = "Bs " + (cambio > 0 ? cambio.toFixed(2) : "0.00");
   }
 
+  // Segunda pantalla: "Mostrar" manda el borrador a la pantalla de cocina y,
+  // mientras esté activo, la pantalla se va actualizando con cada cambio.
+  var mostrando = false;
+  var btnMostrar = document.getElementById("btn-mostrar-pantalla");
+  var temporizadorPantalla = null;
+  var CAT_COCINA = ["COMIDA", "PASTELERÍA"];
+  function enviarPantalla() {
+    var items = carrito.filter(function (it) { return it.precio >= 0; }).map(function (it) {
+      var b = document.querySelector('.pos-producto[data-id="' + it.id + '"]');
+      var cat = b ? (b.getAttribute("data-categoria") || "").toUpperCase() : "";
+      return { nombre: it.nombre + (it.nota ? " (" + it.nota + ")" : ""), cantidad: it.cantidad, cocina: CAT_COCINA.indexOf(cat) >= 0 };
+    });
+    var mesa = document.getElementById("mesa-select");
+    return fetch("/dashboard/cocina/mostrar", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mesa: mesa ? mesa.value : "", items: items })
+    });
+  }
+  function empujarPantalla() {
+    if (!mostrando) return;
+    clearTimeout(temporizadorPantalla);
+    temporizadorPantalla = setTimeout(enviarPantalla, 300);
+  }
+  if (btnMostrar) {
+    btnMostrar.addEventListener("click", function () {
+      mostrando = !mostrando;
+      btnMostrar.textContent = mostrando ? "Ocultar de pantalla" : "Mostrar en pantalla";
+      btnMostrar.classList.toggle("btn-primary", mostrando);
+      if (mostrando) enviarPantalla(); else fetch("/dashboard/cocina/mostrar/limpiar", { method: "POST" });
+    });
+    var mesaSel = document.getElementById("mesa-select");
+    if (mesaSel) mesaSel.addEventListener("change", empujarPantalla);
+  }
+
+  // Clic en una cuenta pendiente: se muestra en la segunda pantalla.
+  document.addEventListener("click", function (e) {
+    var fila = e.target.closest("tr.fila-mostrable");
+    if (!fila || e.target.closest("a, button, form, input, select")) return;
+    fetch("/dashboard/cocina/mostrar/orden/" + fila.getAttribute("data-orden-id"), { method: "POST" })
+      .then(function () {
+        document.querySelectorAll("tr.fila-mostrable.mostrada").forEach(function (r) { r.classList.remove("mostrada"); });
+        fila.classList.add("mostrada");
+      });
+  });
+
   function escapeHtml(texto) {
     var div = document.createElement("div");
     div.textContent = texto;
@@ -991,6 +1037,7 @@
     }
 
     recalcularCambio();
+    if (typeof empujarPantalla === "function") empujarPantalla();
 
     if (!carrito.length) {
       itemsBox.innerHTML = '<p class="muted-sm" id="pos-items-vacio">Toca un producto de la izquierda para agregarlo al pedido.</p>';

@@ -1,4 +1,5 @@
 import hmac
+import json
 import os
 from datetime import datetime, timezone
 
@@ -128,7 +129,71 @@ async def cocina_pantalla_api(x_cocina_token: str = Header(default="")):
             continue
         p["hace_seg"] = max(hace, 0)
         salida.append(p)
-    return JSONResponse(salida)
+    fila = await pool().fetchrow(
+        "SELECT payload, EXTRACT(EPOCH FROM actualizado)::bigint AS ts FROM pantalla_mostrada WHERE id = 1"
+    )
+    mostrada = None
+    if fila and fila["payload"]:
+        mostrada = json.loads(fila["payload"])
+        mostrada["ts"] = fila["ts"]
+    return JSONResponse({"mostrada": mostrada, "pedidos": salida})
+
+
+# --- Comanda "mostrada" en la segunda pantalla -------------------------------
+# El cajero la manda desde Ventas: el borrador del pedido (botón Mostrar) o una
+# cuenta pendiente (clic en su fila). Es una sola fila; mandar otra la reemplaza.
+
+
+async def _guardar_mostrada(payload: dict | None) -> None:
+    await pool().execute(
+        "INSERT INTO pantalla_mostrada (id, payload, actualizado) VALUES (1, $1::jsonb, now()) "
+        "ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, actualizado = now()",
+        json.dumps(payload) if payload else None,
+    )
+
+
+@router.post("/mostrar")
+async def mostrar_borrador(request: Request, session: dict = Depends(require_session)):
+    datos = await request.json()
+    items = []
+    for it in datos.get("items", []):
+        try:
+            cantidad = float(it.get("cantidad", 1))
+        except (TypeError, ValueError):
+            continue
+        nombre = str(it.get("nombre", "")).strip()[:120]
+        if nombre and cantidad > 0:
+            items.append({"nombre": nombre, "cantidad": cantidad, "cocina": bool(it.get("cocina"))})
+    if not items:
+        await _guardar_mostrada(None)
+    else:
+        await _guardar_mostrada({"mesa": str(datos.get("mesa", "")).strip()[:40], "items": items, "origen": "borrador"})
+    return JSONResponse({"ok": True})
+
+
+@router.post("/mostrar/orden/{orden_id}")
+async def mostrar_orden(orden_id: int, session: dict = Depends(require_session)):
+    orden = await pool().fetchrow("SELECT id, mesa FROM ordenes WHERE id = $1", orden_id)
+    if orden is None:
+        return JSONResponse({"ok": False}, status_code=404)
+    filas = await pool().fetch(
+        "SELECT oi.producto_nombre, oi.cantidad, "
+        "COALESCE(UPPER(p.categoria) = ANY($2::text[]), false) AS es_cocina "
+        "FROM orden_items oi LEFT JOIN productos p ON p.id = oi.producto_id "
+        "WHERE oi.orden_id = $1 AND oi.precio_unitario >= 0 ORDER BY oi.id",
+        orden_id, list(CATEGORIAS_COCINA),
+    )
+    await _guardar_mostrada({
+        "mesa": orden["mesa"], "origen": "orden", "orden_id": orden_id,
+        "items": [{"nombre": f["producto_nombre"], "cantidad": float(f["cantidad"]), "cocina": f["es_cocina"]} for f in filas],
+    })
+    return JSONResponse({"ok": True})
+
+
+@router.post("/mostrar/limpiar")
+async def mostrar_limpiar(session: dict = Depends(require_session)):
+    await _guardar_mostrada(None)
+    return JSONResponse({"ok": True})
 
 
 # --- Llamar a cocina -------------------------------------------------------

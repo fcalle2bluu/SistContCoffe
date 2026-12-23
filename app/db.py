@@ -15,8 +15,10 @@ def _ssl_context() -> ssl.SSLContext:
 
 async def init_pool() -> None:
     global _pool
+    url = os.environ["DATABASE_URL"]
+    local = "@localhost" in url or "@127.0.0.1" in url  # BD local de pruebas: sin SSL
     _pool = await asyncpg.create_pool(
-        os.environ["DATABASE_URL"], min_size=1, max_size=10, ssl=_ssl_context()
+        url, min_size=1, max_size=10, ssl=None if local else _ssl_context()
     )
     await _asegurar_columnas()
 
@@ -29,6 +31,11 @@ async def _asegurar_columnas() -> None:
         "ALTER TABLE compras_insumos ADD COLUMN IF NOT EXISTS cantidad_final numeric(12,3)"
     )
     await _pool.execute("ALTER TABLE compras_insumos ADD COLUMN IF NOT EXISTS uso varchar(200)")
+    await _pool.execute(
+        "CREATE TABLE IF NOT EXISTS pantalla_mostrada ("
+        "id int PRIMARY KEY, payload jsonb, actualizado timestamptz NOT NULL DEFAULT now())"
+    )
+    await _pool.execute("ALTER TABLE pantalla_mostrada ENABLE ROW LEVEL SECURITY")
 
 
 async def close_pool() -> None:
