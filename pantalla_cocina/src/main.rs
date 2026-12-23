@@ -22,6 +22,7 @@ struct Config {
     url: String,
     token: String,
     pantalla: Option<usize>, // 1-based
+    zona: u32,               // % superior de la pantalla que se usa (el resto queda negro)
 }
 
 fn config_path() -> PathBuf {
@@ -34,9 +35,9 @@ fn config_path() -> PathBuf {
 fn cargar_config() -> Config {
     let path = config_path();
     if !path.exists() {
-        let _ = std::fs::write(&path, "url=https://sistcontcoffe.onrender.com\ntoken=\npantalla=\n");
+        let _ = std::fs::write(&path, "url=https://sistcontcoffe.onrender.com\ntoken=\npantalla=\nzona=40\n");
     }
-    let mut c = Config::default();
+    let mut c = Config { zona: 40, ..Config::default() };
     for l in std::fs::read_to_string(&path).unwrap_or_default().lines() {
         if let Some((k, v)) = l.split_once('=') {
             let v = v.trim().to_string();
@@ -44,6 +45,7 @@ fn cargar_config() -> Config {
                 "url" => c.url = v,
                 "token" => c.token = v,
                 "pantalla" => c.pantalla = v.parse().ok(),
+                "zona" => c.zona = v.parse().unwrap_or(40).clamp(20, 100),
                 _ => {}
             }
         }
@@ -53,7 +55,7 @@ fn cargar_config() -> Config {
 
 fn guardar_config(c: &Config) {
     let p = c.pantalla.map(|n| n.to_string()).unwrap_or_default();
-    let _ = std::fs::write(config_path(), format!("url={}\ntoken={}\npantalla={}\n", c.url, c.token, p));
+    let _ = std::fs::write(config_path(), format!("url={}\ntoken={}\npantalla={}\nzona={}\n", c.url, c.token, p, c.zona));
 }
 
 // ---------------------------------------------------------------- datos
@@ -365,12 +367,17 @@ fn bs(v: f64) -> String {
 }
 
 fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mostrada, estado: &str) {
+    // `h` ya es solo la franja útil; todo se calcula en proporción a ella.
     buf.fill(0x101010);
-    let s = (h as f32 / 800.0).max(0.6);
-    let wf = w as f32;
-    let margen = 30.0 * s;
-    // Cabecera: mesa a la izquierda, número de orden a la derecha.
-    let cab = 96.0 * s;
+    let (wf, hu) = (w as f32, h as f32);
+    let margen = wf * 0.02;
+
+    let subtotal: f64 = m.items.iter().filter(|i| i.precio >= 0.0).map(|i| i.precio * i.cantidad).sum();
+    let descuento: f64 = m.items.iter().filter(|i| i.precio < 0.0).map(|i| -i.precio * i.cantidad).sum();
+    let total = subtotal - descuento;
+
+    // Cabecera: MESA #orden ........ TOTAL Bs 95.00
+    let cab = hu * 0.23;
     rect(buf, w, h, 0.0, 0.0, wf, cab, 0x2E7D32);
     let mesa = if !m.mesa.is_empty() && m.mesa.chars().all(|c| c.is_ascii_digit()) {
         format!("MESA {}", m.mesa)
@@ -379,51 +386,61 @@ fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mo
     } else {
         m.mesa.to_uppercase()
     };
-    cv.texto(buf, w, h, margen, 10.0 * s, &mesa, 66.0 * s, 0xFFFFFF, true);
+    let sz_cab = cab * 0.72;
+    let mw = cv.texto(buf, w, h, margen, cab * 0.06, &mesa, sz_cab, 0xFFFFFF, true);
+    let mut x_libre = margen + mw + 16.0;
     if m.orden_id > 0 {
         let t = format!("#{}", m.orden_id);
-        let tw = cv.ancho(&t, 34.0 * s, false);
-        cv.texto(buf, w, h, wf - tw - margen, 32.0 * s, &t, 34.0 * s, 0xFFFFFF, false);
+        x_libre += cv.texto(buf, w, h, x_libre, cab * 0.40, &t, cab * 0.30, 0xDCEDC8, false) + 16.0;
+    }
+    let tt = format!("Bs {}", bs(total));
+    let tw = cv.ancho(&tt, sz_cab, true);
+    let x_tot = wf - margen - tw;
+    cv.texto(buf, w, h, x_tot, cab * 0.06, &tt, sz_cab, 0xFFD54F, true);
+    let lw = cv.ancho("TOTAL", cab * 0.30, true);
+    cv.texto(buf, w, h, x_tot - lw - 14.0, cab * 0.40, "TOTAL", cab * 0.30, 0xFFFFFF, true);
+    if descuento > 0.0 {
+        let t = format!("Subt. {}  Desc. -{}", bs(subtotal), bs(descuento));
+        let ts = cab * 0.27;
+        let ancho = cv.ancho(&t, ts, false);
+        if x_libre + ancho < x_tot - lw - 30.0 {
+            cv.texto(buf, w, h, x_libre, cab * 0.42, &t, ts, 0xFFCDD2, false);
+        }
     }
 
-    // Totales.
-    let subtotal: f64 = m.items.iter().filter(|i| i.precio >= 0.0).map(|i| i.precio * i.cantidad).sum();
-    let descuento: f64 = m.items.iter().filter(|i| i.precio < 0.0).map(|i| -i.precio * i.cantidad).sum();
-    let total = subtotal - descuento;
-    let pie = if descuento > 0.0 { 190.0 * s } else { 120.0 * s };
-
-    // Columnas: Cant | Producto | P. unit. | Subtotal (alineadas a la derecha las de dinero).
-    let x_cant = margen;
-    let x_sub = wf - margen;
-    let x_pu = wf - margen - 240.0 * s;
-    let x_nom = margen + 120.0 * s;
-    let tit = 40.0 * s;
-    let y_tit = cab;
-    rect(buf, w, h, 0.0, y_tit, wf, tit, 0x1c1c1c);
-    let ft = 22.0 * s;
-    cv.texto(buf, w, h, x_cant, y_tit + 8.0 * s, "CANT.", ft, 0x9E9E9E, true);
-    cv.texto(buf, w, h, x_nom, y_tit + 8.0 * s, "PRODUCTO", ft, 0x9E9E9E, true);
-    for (t, xr) in [("P. UNIT. (Bs)", x_pu), ("SUBTOTAL (Bs)", x_sub)] {
-        let tw = cv.ancho(t, ft, true);
-        cv.texto(buf, w, h, xr - tw, y_tit + 8.0 * s, t, ft, 0x9E9E9E, true);
-    }
-
-    // Filas: el tamaño se ajusta para que quepan todas.
-    let top = y_tit + tit;
-    let disp = h as f32 - top - pie;
+    // Filas: el tamaño se ajusta para que quepan todas en la franja.
+    let tit = hu * 0.085;
+    let top = cab + tit;
+    let disp = hu - top - hu * 0.015;
     let n = m.items.len().max(1) as f32;
-    let size = (50.0 * s).min(disp / (n * 1.4));
-    let alto = size * 1.4;
+    let size = (hu * 0.14).min(disp / (n * 1.3));
+    let alto = size * 1.3;
+    let x_cant = margen;
+    // Columnas fijas (no dependen de cuántas filas haya): solo la letra de las filas se achica.
+    let refsz = hu * 0.14;
+    let x_nom = margen + refsz * 2.6;
+    let x_sub = wf - margen;
+    let x_pu = x_sub - refsz * 4.8;
+
+    rect(buf, w, h, 0.0, cab, wf, tit, 0x1c1c1c);
+    let ft = tit * 0.55;
+    cv.texto(buf, w, h, x_cant, cab + tit * 0.2, "CANT.", ft, 0x9E9E9E, true);
+    cv.texto(buf, w, h, x_nom, cab + tit * 0.2, "PRODUCTO", ft, 0x9E9E9E, true);
+    for (t, xr) in [("P. UNIT.", x_pu), ("SUBTOTAL", x_sub)] {
+        let tw = cv.ancho(t, ft, true);
+        cv.texto(buf, w, h, xr - tw, cab + tit * 0.2, t, ft, 0x9E9E9E, true);
+    }
+
+    for i in (1..m.items.len()).step_by(2) {
+        rect(buf, w, h, 0.0, top + i as f32 * alto, wf, alto, 0x1a1a1a);
+    }
     for (i, it) in m.items.iter().enumerate() {
         let y = top + i as f32 * alto;
-        if i % 2 == 1 {
-            rect(buf, w, h, 0.0, y, wf, alto, 0x181818);
-        }
-        let ty = y + (alto - size) / 2.0;
+        let ty = y + (alto - size) / 2.0 - size * 0.05;
         let neg = it.precio < 0.0;
         let col = if neg { 0xFF8A80 } else { 0xFFFFFF };
         cv.texto(buf, w, h, x_cant, ty, &format!("{} x", cant_txt(it.cantidad)), size, if neg { 0xFF8A80 } else { 0xFFD54F }, true);
-        let nombre = cv.recortar(&it.nombre, x_pu - x_nom - 230.0 * s, size, it.cocina);
+        let nombre = cv.recortar(&it.nombre, x_pu - size * 3.4 - x_nom, size, it.cocina);
         cv.texto(buf, w, h, x_nom, ty, &nombre, size, col, it.cocina);
         let p = bs(it.precio);
         let pw = cv.ancho(&p, size, false);
@@ -432,27 +449,8 @@ fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mo
         let sw = cv.ancho(&st, size, true);
         cv.texto(buf, w, h, x_sub - sw, ty, &st, size, col, true);
     }
-
-    // Pie: subtotal / descuento (si hay) y TOTAL grande.
-    let py = h as f32 - pie;
-    rect(buf, w, h, 0.0, py, wf, pie, 0x1c1c1c);
-    rect(buf, w, h, 0.0, py, wf, 3.0 * s, 0x2E7D32);
-    let mut y = py + 12.0 * s;
-    if descuento > 0.0 {
-        for (t, v, c) in [("Subtotal", format!("Bs {}", bs(subtotal)), 0xBDBDBD), ("Descuento", format!("-Bs {}", bs(descuento)), 0xFF8A80)] {
-            let vw = cv.ancho(&v, 28.0 * s, true);
-            cv.texto(buf, w, h, margen, y, t, 28.0 * s, 0x9E9E9E, false);
-            cv.texto(buf, w, h, wf - margen - vw, y, &v, 28.0 * s, c, true);
-            y += 36.0 * s;
-        }
-        y += 4.0 * s;
-    }
-    cv.texto(buf, w, h, margen, y + 14.0 * s, "TOTAL", 40.0 * s, 0xFFFFFF, true);
-    let tt = format!("Bs {}", bs(total));
-    let tw = cv.ancho(&tt, 78.0 * s, true);
-    cv.texto(buf, w, h, wf - margen - tw, y - 4.0 * s, &tt, 78.0 * s, 0xFFD54F, true);
     if !estado.is_empty() {
-        cv.texto(buf, w, h, margen, h as f32 - 28.0 * s, estado, 20.0 * s, 0xFF5252, true);
+        cv.texto(buf, w, h, margen, hu - hu * 0.07, estado, hu * 0.055, 0xFF5252, true);
     }
 }
 
@@ -574,10 +572,16 @@ impl App {
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         let (w, h) = (sz.width as usize, sz.height as usize);
         match self.modo {
-            Modo::Comandas if self.mostrada.is_some() => {
-                dibujar_mostrada(&mut self.canvas, &mut buffer, w, h, self.mostrada.as_ref().unwrap(), &self.estado)
+            Modo::Comandas => {
+                // Solo se usa la franja superior (zona %); el resto queda negro.
+                let hu = (h * self.cfg.zona as usize / 100).max(1);
+                let (arriba, abajo) = buffer.split_at_mut(w * hu);
+                abajo.fill(0);
+                match &self.mostrada {
+                    Some(m) => dibujar_mostrada(&mut self.canvas, arriba, w, hu, m, &self.estado),
+                    None => dibujar_comandas(&mut self.canvas, arriba, w, hu, &self.pedidos, self.recibido, &self.estado),
+                }
             }
-            Modo::Comandas => dibujar_comandas(&mut self.canvas, &mut buffer, w, h, &self.pedidos, self.recibido, &self.estado),
             Modo::Seleccion => {
                 let s = win.scale_factor() as f32;
                 let aviso = if self.cfg.token.is_empty() {
