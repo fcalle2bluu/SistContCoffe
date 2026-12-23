@@ -8,6 +8,7 @@ winit = "0.30"
 softbuffer = "0.4"
 fontdue = "0.9"
 serde_json = "1"
+png = "0.17"
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(windows)'.dependencies]

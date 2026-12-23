@@ -172,7 +172,24 @@ fn alarma() {
 }
 
 // ---------------------------------------------------------------- dibujo
+struct Logo {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+}
+
+fn cargar_logo() -> Logo {
+    let dec = png::Decoder::new(&include_bytes!("../logo.png")[..]);
+    let mut rd = dec.read_info().expect("logo");
+    let mut data = vec![0; rd.output_buffer_size()];
+    let info = rd.next_frame(&mut data).expect("logo");
+    data.truncate(info.buffer_size());
+    Logo { w: info.width as usize, h: info.height as usize, rgba: data }
+}
+
 struct Canvas {
+    logo: Logo,
+    logo_cache: Option<(usize, usize, usize, usize, Vec<u32>)>, // zona w,h -> tamaño y píxeles ya escalados
     reg: fontdue::Font,
     bold: fontdue::Font,
     cache: HashMap<(char, u32, bool), (fontdue::Metrics, Vec<u8>)>,
@@ -196,7 +213,7 @@ impl Canvas {
         let bold = cargar_fuente(&["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"]).unwrap_or_else(|| {
             cargar_fuente(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]).unwrap()
         });
-        Canvas { reg, bold, cache: HashMap::new() }
+        Canvas { logo: cargar_logo(), logo_cache: None, reg, bold, cache: HashMap::new() }
     }
 
     fn glyph(&mut self, c: char, size: f32, bold: bool) -> &(fontdue::Metrics, Vec<u8>) {
@@ -276,6 +293,44 @@ fn rect(buf: &mut [u32], w: usize, h: usize, x: f32, y: f32, rw: f32, rh: f32, c
     let y1 = ((y + rh).round() as i32).clamp(0, h as i32) as usize;
     for yy in y0..y1 {
         buf[yy * w + x0.min(x1)..yy * w + x1].fill(color);
+    }
+}
+
+/// Pantalla en reposo: el logo, lo más grande posible dentro de la zona útil.
+fn dibujar_logo(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize) {
+    buf.fill(0x000000);
+    let (lw, lh) = (cv.logo.w, cv.logo.h);
+    let k = (w as f32 / lw as f32).min(h as f32 / lh as f32) * 0.97;
+    let (dw, dh) = (((lw as f32 * k) as usize).max(1), ((lh as f32 * k) as usize).max(1));
+    let vigente = matches!(&cv.logo_cache, Some((cw, ch, _, _, _)) if *cw == w && *ch == h);
+    if !vigente {
+        // Reducción por promedio de área (suaviza bien al achicar).
+        let mut px = vec![0u32; dw * dh];
+        for y in 0..dh {
+            let (y0, y1) = (y * lh / dh, ((y + 1) * lh / dh).max(y * lh / dh + 1).min(lh));
+            for x in 0..dw {
+                let (x0, x1) = (x * lw / dw, ((x + 1) * lw / dw).max(x * lw / dw + 1).min(lw));
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let i = (sy * lw + sx) * 4;
+                        let a = cv.logo.rgba[i + 3] as u32;
+                        r += cv.logo.rgba[i] as u32 * a / 255;
+                        g += cv.logo.rgba[i + 1] as u32 * a / 255;
+                        b += cv.logo.rgba[i + 2] as u32 * a / 255;
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                px[y * dw + x] = ((r / n) << 16) | ((g / n) << 8) | (b / n);
+            }
+        }
+        cv.logo_cache = Some((w, h, dw, dh, px));
+    }
+    let (_, _, dw, dh, px) = cv.logo_cache.as_ref().unwrap();
+    let (ox, oy) = ((w - dw) / 2, (h - dh) / 2);
+    for y in 0..*dh {
+        buf[(oy + y) * w + ox..(oy + y) * w + ox + dw].copy_from_slice(&px[y * dw..(y + 1) * dw]);
     }
 }
 
@@ -579,7 +634,7 @@ impl App {
                 abajo.fill(0);
                 match &self.mostrada {
                     Some(m) => dibujar_mostrada(&mut self.canvas, arriba, w, hu, m, &self.estado),
-                    None => dibujar_comandas(&mut self.canvas, arriba, w, hu, &self.pedidos, self.recibido, &self.estado),
+                    None => dibujar_logo(&mut self.canvas, arriba, w, hu),
                 }
             }
             Modo::Seleccion => {
