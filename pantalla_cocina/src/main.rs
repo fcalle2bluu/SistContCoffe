@@ -300,7 +300,7 @@ fn rect(buf: &mut [u32], w: usize, h: usize, x: f32, y: f32, rw: f32, rh: f32, c
 fn dibujar_logo(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize) {
     buf.fill(0x000000);
     let (lw, lh) = (cv.logo.w, cv.logo.h);
-    let k = (w as f32 / lw as f32).min(h as f32 / lh as f32) * 0.97;
+    let k = (w as f32 / lw as f32).min(h as f32 / lh as f32);
     let (dw, dh) = (((lw as f32 * k) as usize).max(1), ((lh as f32 * k) as usize).max(1));
     let vigente = matches!(&cv.logo_cache, Some((cw, ch, _, _, _)) if *cw == w && *ch == h);
     if !vigente {
@@ -627,14 +627,17 @@ impl App {
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         let (w, h) = (sz.width as usize, sz.height as usize);
         match self.modo {
+            Modo::Comandas if self.mostrada.is_none() => {
+                // En reposo: el logo al 100 % de la pantalla.
+                dibujar_logo(&mut self.canvas, &mut buffer, w, h)
+            }
             Modo::Comandas => {
                 // Solo se usa la franja superior (zona %); el resto queda negro.
                 let hu = (h * self.cfg.zona as usize / 100).max(1);
                 let (arriba, abajo) = buffer.split_at_mut(w * hu);
                 abajo.fill(0);
-                match &self.mostrada {
-                    Some(m) => dibujar_mostrada(&mut self.canvas, arriba, w, hu, m, &self.estado),
-                    None => dibujar_logo(&mut self.canvas, arriba, w, hu),
+                if let Some(m) = &self.mostrada {
+                    dibujar_mostrada(&mut self.canvas, arriba, w, hu, m, &self.estado);
                 }
             }
             Modo::Seleccion => {
