@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, Request
+import hmac
+import os
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app import bitacora
@@ -100,6 +104,31 @@ def _serializar_pedidos(pedidos: list) -> list:
 async def cocina_pedidos_api(session: dict = Depends(require_session)):
     pedidos = await _pedidos_cocina()
     return JSONResponse(_serializar_pedidos(pedidos))
+
+
+# Pantalla de comandas (programa nativo en Rust, ver pantalla_cocina/). No usa
+# cookie de sesión: se autentica con el token fijo COCINA_TOKEN (variable de
+# entorno) en la cabecera X-Cocina-Token. Devuelve las comandas pendientes y
+# las cobradas hace menos de MINUTOS_COBRADAS, con su antigüedad en segundos.
+MINUTOS_COBRADAS = 10
+
+
+@router_api.get("/api/cocina/pantalla")
+async def cocina_pantalla_api(x_cocina_token: str = Header(default="")):
+    esperado = os.environ.get("COCINA_TOKEN", "")
+    if not esperado or not hmac.compare_digest(x_cocina_token.encode(), esperado.encode()):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    ahora = datetime.now(timezone.utc)
+    salida = []
+    for p in _serializar_pedidos(await _pedidos_cocina()):
+        if not p["productos"]:
+            continue
+        hace = int((ahora - datetime.fromisoformat(p["hora"])).total_seconds()) if p["hora"] else 0
+        if not p["pendiente"] and hace > MINUTOS_COBRADAS * 60:
+            continue
+        p["hace_seg"] = max(hace, 0)
+        salida.append(p)
+    return JSONResponse(salida)
 
 
 # --- Llamar a cocina -------------------------------------------------------
