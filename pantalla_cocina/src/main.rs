@@ -634,10 +634,14 @@ impl App {
                 dibujar_logo(&mut self.canvas, &mut buffer, w, h)
             }
             Modo::Comandas => {
-                // Solo se usa la franja superior (zona %); el resto queda negro.
+                // Comanda en la franja superior (zona %); en el resto va el logo.
                 let hu = (h * self.cfg.zona as usize / 100).max(1);
                 let (arriba, abajo) = buffer.split_at_mut(w * hu);
-                abajo.fill(0);
+                if h > hu {
+                    dibujar_logo(&mut self.canvas, abajo, w, h - hu);
+                } else {
+                    abajo.fill(0);
+                }
                 if let Some(m) = &self.mostrada {
                     dibujar_mostrada(&mut self.canvas, arriba, w, hu, m, &self.estado);
                 }
