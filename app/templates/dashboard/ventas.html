@@ -1003,8 +1003,11 @@
   // Clic en una cuenta pendiente: se muestra en la segunda pantalla.
   document.addEventListener("click", function (e) {
     var fila = e.target.closest("tr.fila-mostrable");
-    if (!fila || e.target.closest("a, button, form, input, select")) return;
-    fetch("/dashboard/cocina/mostrar/orden/" + fila.getAttribute("data-orden-id"), { method: "POST" })
+    // Cualquier clic en la fila (incluidos Ticket, + Productos, Cobrar, Descuento) la muestra;
+    // se excluye Cancelar para no dejar en pantalla un pedido que se está anulando.
+    if (!fila || e.target.closest("form, input, select")) return;
+    // keepalive: el envío sigue aunque el enlace (Cobrar, Descuento) navegue enseguida.
+    fetch("/dashboard/cocina/mostrar/orden/" + fila.getAttribute("data-orden-id"), { method: "POST", keepalive: true })
       .then(function () {
         document.querySelectorAll("tr.fila-mostrable.mostrada").forEach(function (r) { r.classList.remove("mostrada"); });
         fila.classList.add("mostrada");
