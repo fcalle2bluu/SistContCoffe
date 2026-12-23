@@ -1285,6 +1285,7 @@ name = "pantalla_cocina"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "native-tls",
  "png",
  "serde_json",
  "softbuffer",

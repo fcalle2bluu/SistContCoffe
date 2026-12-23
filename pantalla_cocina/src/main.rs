@@ -145,14 +145,16 @@ fn consultar(agent: &ureq::Agent, url: &str, token: &str) -> Result<Datos, Strin
         .map_err(|e| match e {
             ureq::Error::Status(401, _) => "Token incorrecto".to_string(),
             ureq::Error::Status(c, _) => format!("Servidor respondió {c}"),
-            _ => "Sin conexión".to_string(),
+            ureq::Error::Transport(t) => format!("Sin conexión ({:?}) {}", t.kind(), t.message().unwrap_or("").chars().take(60).collect::<String>()),
         })?;
     let v: serde_json::Value = serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
     Ok(parsear(&v))
 }
 
 fn trabajador(url: String, token: String, proxy: EventLoopProxy<UserEvent>) {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let mut ab = ureq::AgentBuilder::new().timeout(Duration::from_secs(30));
+    if let Ok(c) = native_tls::TlsConnector::new() { ab = ab.tls_connector(std::sync::Arc::new(c)); }
+    let agent = ab.build();
     loop {
         if proxy.send_event(UserEvent::Datos(consultar(&agent, &url, &token))).is_err() {
             return;
