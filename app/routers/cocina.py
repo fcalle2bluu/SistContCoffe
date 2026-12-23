@@ -161,9 +161,13 @@ async def mostrar_borrador(request: Request, session: dict = Depends(require_ses
             cantidad = float(it.get("cantidad", 1))
         except (TypeError, ValueError):
             continue
+        try:
+            precio = float(it.get("precio", 0))
+        except (TypeError, ValueError):
+            precio = 0.0
         nombre = str(it.get("nombre", "")).strip()[:120]
         if nombre and cantidad > 0:
-            items.append({"nombre": nombre, "cantidad": cantidad, "cocina": bool(it.get("cocina"))})
+            items.append({"nombre": nombre, "cantidad": cantidad, "cocina": bool(it.get("cocina")), "precio": precio})
     if not items:
         await _guardar_mostrada(None)
     else:
@@ -177,15 +181,15 @@ async def mostrar_orden(orden_id: int, session: dict = Depends(require_session))
     if orden is None:
         return JSONResponse({"ok": False}, status_code=404)
     filas = await pool().fetch(
-        "SELECT oi.producto_nombre, oi.cantidad, "
+        "SELECT oi.producto_nombre, oi.cantidad, oi.precio_unitario, "
         "COALESCE(UPPER(p.categoria) = ANY($2::text[]), false) AS es_cocina "
         "FROM orden_items oi LEFT JOIN productos p ON p.id = oi.producto_id "
-        "WHERE oi.orden_id = $1 AND oi.precio_unitario >= 0 ORDER BY oi.id",
+        "WHERE oi.orden_id = $1 ORDER BY oi.id",
         orden_id, list(CATEGORIAS_COCINA),
     )
     await _guardar_mostrada({
         "mesa": orden["mesa"], "origen": "orden", "orden_id": orden_id,
-        "items": [{"nombre": f["producto_nombre"], "cantidad": float(f["cantidad"]), "cocina": f["es_cocina"]} for f in filas],
+        "items": [{"nombre": f["producto_nombre"], "cantidad": float(f["cantidad"]), "cocina": f["es_cocina"], "precio": float(f["precio_unitario"])} for f in filas],
     })
     return JSONResponse({"ok": True})
 

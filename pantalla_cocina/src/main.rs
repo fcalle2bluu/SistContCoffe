@@ -61,6 +61,7 @@ struct Item {
     nombre: String,
     cantidad: f64,
     cocina: bool,
+    precio: f64,
 }
 
 struct Pedido {
@@ -95,6 +96,7 @@ fn parsear_items(v: &serde_json::Value) -> Vec<Item> {
             nombre: i["nombre"].as_str().unwrap_or("").to_string(),
             cantidad: i["cantidad"].as_f64().unwrap_or(1.0),
             cocina: i["cocina"].as_bool().unwrap_or(false),
+            precio: i["precio"].as_f64().unwrap_or(0.0),
         })
         .collect()
 }
@@ -125,6 +127,7 @@ fn parsear_pedidos(v: &serde_json::Value) -> Vec<Pedido> {
                     nombre: i["nombre"].as_str().unwrap_or("").to_string(),
                     cantidad: i["cantidad"].as_f64().unwrap_or(1.0),
                     cocina: i["cocina"].as_bool().unwrap_or(false),
+                    precio: 0.0,
                 })
                 .collect(),
         });
@@ -357,11 +360,18 @@ fn dibujar_comandas(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, pedido
     cv.texto(buf, w, h, w as f32 - tw - 24.0 * s, 18.0 * s, &txt, 26.0 * s, col, true);
 }
 
+fn bs(v: f64) -> String {
+    format!("{:.2}", v)
+}
+
 fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mostrada, estado: &str) {
     buf.fill(0x101010);
     let s = (h as f32 / 800.0).max(0.6);
-    let cab = 110.0 * s;
-    rect(buf, w, h, 0.0, 0.0, w as f32, cab, 0x2E7D32);
+    let wf = w as f32;
+    let margen = 30.0 * s;
+    // Cabecera: mesa a la izquierda, número de orden a la derecha.
+    let cab = 96.0 * s;
+    rect(buf, w, h, 0.0, 0.0, wf, cab, 0x2E7D32);
     let mesa = if !m.mesa.is_empty() && m.mesa.chars().all(|c| c.is_ascii_digit()) {
         format!("MESA {}", m.mesa)
     } else if m.mesa.is_empty() {
@@ -369,27 +379,80 @@ fn dibujar_mostrada(cv: &mut Canvas, buf: &mut [u32], w: usize, h: usize, m: &Mo
     } else {
         m.mesa.to_uppercase()
     };
-    cv.texto(buf, w, h, 30.0 * s, 14.0 * s, &mesa, 72.0 * s, 0xFFFFFF, true);
+    cv.texto(buf, w, h, margen, 10.0 * s, &mesa, 66.0 * s, 0xFFFFFF, true);
     if m.orden_id > 0 {
         let t = format!("#{}", m.orden_id);
-        let tw = cv.ancho(&t, 36.0 * s, false);
-        cv.texto(buf, w, h, w as f32 - tw - 30.0 * s, 36.0 * s, &t, 36.0 * s, 0xFFFFFF, false);
+        let tw = cv.ancho(&t, 34.0 * s, false);
+        cv.texto(buf, w, h, wf - tw - margen, 32.0 * s, &t, 34.0 * s, 0xFFFFFF, false);
     }
-    // El tamaño del texto se ajusta para que quepan todas las líneas.
+
+    // Totales.
+    let subtotal: f64 = m.items.iter().filter(|i| i.precio >= 0.0).map(|i| i.precio * i.cantidad).sum();
+    let descuento: f64 = m.items.iter().filter(|i| i.precio < 0.0).map(|i| -i.precio * i.cantidad).sum();
+    let total = subtotal - descuento;
+    let pie = if descuento > 0.0 { 190.0 * s } else { 120.0 * s };
+
+    // Columnas: Cant | Producto | P. unit. | Subtotal (alineadas a la derecha las de dinero).
+    let x_cant = margen;
+    let x_sub = wf - margen;
+    let x_pu = wf - margen - 240.0 * s;
+    let x_nom = margen + 120.0 * s;
+    let tit = 40.0 * s;
+    let y_tit = cab;
+    rect(buf, w, h, 0.0, y_tit, wf, tit, 0x1c1c1c);
+    let ft = 22.0 * s;
+    cv.texto(buf, w, h, x_cant, y_tit + 8.0 * s, "CANT.", ft, 0x9E9E9E, true);
+    cv.texto(buf, w, h, x_nom, y_tit + 8.0 * s, "PRODUCTO", ft, 0x9E9E9E, true);
+    for (t, xr) in [("P. UNIT. (Bs)", x_pu), ("SUBTOTAL (Bs)", x_sub)] {
+        let tw = cv.ancho(t, ft, true);
+        cv.texto(buf, w, h, xr - tw, y_tit + 8.0 * s, t, ft, 0x9E9E9E, true);
+    }
+
+    // Filas: el tamaño se ajusta para que quepan todas.
+    let top = y_tit + tit;
+    let disp = h as f32 - top - pie;
     let n = m.items.len().max(1) as f32;
-    let disp = h as f32 - cab - 40.0 * s;
-    let size = (72.0 * s).min(disp / (n * 1.35));
-    let linea = size * 1.35;
+    let size = (50.0 * s).min(disp / (n * 1.4));
+    let alto = size * 1.4;
     for (i, it) in m.items.iter().enumerate() {
-        let y = cab + 24.0 * s + i as f32 * linea;
-        let q = format!("{} x", cant_txt(it.cantidad));
-        let qw = cv.texto(buf, w, h, 30.0 * s, y, &q, size, 0xFFD54F, true);
-        let x = 30.0 * s + qw.max(size * 1.9) + size * 0.3;
-        let nombre = cv.recortar(&it.nombre, w as f32 - x - 30.0 * s, size, true);
-        cv.texto(buf, w, h, x, y, &nombre, size, 0xFFFFFF, it.cocina);
+        let y = top + i as f32 * alto;
+        if i % 2 == 1 {
+            rect(buf, w, h, 0.0, y, wf, alto, 0x181818);
+        }
+        let ty = y + (alto - size) / 2.0;
+        let neg = it.precio < 0.0;
+        let col = if neg { 0xFF8A80 } else { 0xFFFFFF };
+        cv.texto(buf, w, h, x_cant, ty, &format!("{} x", cant_txt(it.cantidad)), size, if neg { 0xFF8A80 } else { 0xFFD54F }, true);
+        let nombre = cv.recortar(&it.nombre, x_pu - x_nom - 230.0 * s, size, it.cocina);
+        cv.texto(buf, w, h, x_nom, ty, &nombre, size, col, it.cocina);
+        let p = bs(it.precio);
+        let pw = cv.ancho(&p, size, false);
+        cv.texto(buf, w, h, x_pu - pw, ty, &p, size, 0xBDBDBD, false);
+        let st = bs(it.precio * it.cantidad);
+        let sw = cv.ancho(&st, size, true);
+        cv.texto(buf, w, h, x_sub - sw, ty, &st, size, col, true);
     }
+
+    // Pie: subtotal / descuento (si hay) y TOTAL grande.
+    let py = h as f32 - pie;
+    rect(buf, w, h, 0.0, py, wf, pie, 0x1c1c1c);
+    rect(buf, w, h, 0.0, py, wf, 3.0 * s, 0x2E7D32);
+    let mut y = py + 12.0 * s;
+    if descuento > 0.0 {
+        for (t, v, c) in [("Subtotal", format!("Bs {}", bs(subtotal)), 0xBDBDBD), ("Descuento", format!("-Bs {}", bs(descuento)), 0xFF8A80)] {
+            let vw = cv.ancho(&v, 28.0 * s, true);
+            cv.texto(buf, w, h, margen, y, t, 28.0 * s, 0x9E9E9E, false);
+            cv.texto(buf, w, h, wf - margen - vw, y, &v, 28.0 * s, c, true);
+            y += 36.0 * s;
+        }
+        y += 4.0 * s;
+    }
+    cv.texto(buf, w, h, margen, y + 14.0 * s, "TOTAL", 40.0 * s, 0xFFFFFF, true);
+    let tt = format!("Bs {}", bs(total));
+    let tw = cv.ancho(&tt, 78.0 * s, true);
+    cv.texto(buf, w, h, wf - margen - tw, y - 4.0 * s, &tt, 78.0 * s, 0xFFD54F, true);
     if !estado.is_empty() {
-        cv.texto(buf, w, h, 30.0 * s, h as f32 - 34.0 * s, estado, 22.0 * s, 0xFF5252, true);
+        cv.texto(buf, w, h, margen, h as f32 - 28.0 * s, estado, 20.0 * s, 0xFF5252, true);
     }
 }
 

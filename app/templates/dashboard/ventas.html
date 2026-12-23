@@ -973,10 +973,10 @@
   var temporizadorPantalla = null;
   var CAT_COCINA = ["COMIDA", "PASTELERÍA"];
   function enviarPantalla() {
-    var items = carrito.filter(function (it) { return it.precio >= 0; }).map(function (it) {
+    var items = carrito.map(function (it) {
       var b = document.querySelector('.pos-producto[data-id="' + it.id + '"]');
       var cat = b ? (b.getAttribute("data-categoria") || "").toUpperCase() : "";
-      return { nombre: it.nombre + (it.nota ? " (" + it.nota + ")" : ""), cantidad: it.cantidad, cocina: CAT_COCINA.indexOf(cat) >= 0 };
+      return { nombre: it.nombre + (it.nota ? " (" + it.nota + ")" : ""), cantidad: it.cantidad, precio: it.precio, cocina: CAT_COCINA.indexOf(cat) >= 0 };
     });
     var mesa = document.getElementById("mesa-select");
     return fetch("/dashboard/cocina/mostrar", {
