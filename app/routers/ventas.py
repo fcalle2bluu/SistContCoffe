@@ -549,6 +549,72 @@ async def _registrar_reposicion_caja_en_diario(fecha, monto: float, motivo: str,
             )
 
 
+def _glosa_asiento_caja(movimiento) -> str | None:
+    """Glosa con la que se asentó un ingreso a caja o una reposición (la misma
+    que usan _registrar_ingreso_caja_en_diario y _registrar_reposicion_caja_en_diario).
+    None si ese movimiento no genera asiento (ingreso que no es EFECTIVO ni QR)."""
+    motivo, responsable = movimiento["motivo"], movimiento["responsable"]
+    if movimiento["tipo"] == "reposicion":
+        return f"Reposición de caja desde Caja Moneda Nacional — {motivo} (responsable: {responsable})."
+    if movimiento["tipo"] == "ingreso":
+        if movimiento["tipo_pago"] == "EFECTIVO":
+            return f"Ingreso a Caja Moneda Nacional desde Caja Chica — {motivo} (responsable: {responsable})."
+        if movimiento["tipo_pago"] == "QR":
+            return f"Ingreso a Banco desde Caja Chica — {motivo} (responsable: {responsable})."
+    return None
+
+
+async def _nro_asiento_de_movimiento_caja(conn, movimiento) -> int | None:
+    """Ubica el asiento de un ingreso o reposición por fecha, glosa exacta y
+    monto (el más reciente si hubiera dos iguales)."""
+    glosa = _glosa_asiento_caja(movimiento)
+    if glosa is None:
+        return None
+    return await conn.fetchval(
+        "SELECT nro_asiento FROM libro_diario WHERE fecha = $1 AND glosa = $2 "
+        "GROUP BY nro_asiento HAVING ROUND(SUM(haber), 2) = ROUND($3::numeric, 2) "
+        "ORDER BY nro_asiento DESC LIMIT 1",
+        _fecha_bolivia(movimiento["creado_en"]), glosa, movimiento["monto"],
+    )
+
+
+async def _eliminar_asiento_movimiento_caja(movimiento) -> bool:
+    """Borra del Libro Diario el asiento de un ingreso a caja o reposición que
+    se elimina, y renumera el Diario para cerrar el hueco."""
+    async with pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('libro_diario_nro_asiento'))")
+            nro = await _nro_asiento_de_movimiento_caja(conn, movimiento)
+            if nro is None:
+                return False
+            await conn.execute("DELETE FROM libro_diario WHERE nro_asiento = $1", nro)
+            await _ordenar_diario(conn)
+            return True
+
+
+async def _actualizar_reposicion_en_diario(anterior, nuevo) -> bool:
+    """Rehace el asiento de una reposición editada (monto, motivo, fecha). Si
+    la fecha no cambió conserva su número de asiento. Si no encuentra el
+    original, no toca nada y devuelve False."""
+    async with pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('libro_diario_nro_asiento'))")
+            nro = await _nro_asiento_de_movimiento_caja(conn, anterior)
+            if nro is None:
+                return False
+            await conn.execute("DELETE FROM libro_diario WHERE nro_asiento = $1", nro)
+            fecha = _fecha_bolivia(nuevo["creado_en"])
+            if fecha != _fecha_bolivia(anterior["creado_en"]):
+                nro = await _siguiente_nro_asiento(conn, fecha)
+            monto = float(nuevo["monto"])
+            await _insertar_lineas(
+                conn, fecha, nro,
+                [(CUENTA_CAJA_CHICA, monto, 0), (CUENTA_CAJA_EFECTIVO, 0, monto)],
+                _glosa_asiento_caja(nuevo),
+            )
+            return True
+
+
 async def _registrar_ventas_facturadas_en_diario(turno_id: int, conn=None) -> None:
     """Al cerrar un turno, asienta las ventas con factura (EFEC/FAC, QR/FAC y
     POS/FAC) desglosando IT (3%) e IVA (13%) sobre el total, igual que se
@@ -734,6 +800,7 @@ async def _ventas_context(
     hora_id: int | None = None,
     editar_egreso_id: int | None = None,
     editar_ingreso_id: int | None = None,
+    editar_reposicion_id: int | None = None,
     error: str | None = None,
     mesa_seleccionada: str | None = None,
     cierre_estado: str | None = None,
@@ -906,6 +973,7 @@ async def _ventas_context(
         "hora_id": hora_id,
         "editar_egreso_id": editar_egreso_id,
         "editar_ingreso_id": editar_ingreso_id,
+        "editar_reposicion_id": editar_reposicion_id,
         "tipos_pago": TIPOS_PAGO,
         "denominaciones": DENOMINACIONES,
         "error": error,
@@ -924,12 +992,14 @@ async def ventas_page(
     hora: int | None = None,
     editar_egreso: int | None = None,
     editar_ingreso: int | None = None,
+    editar_reposicion: int | None = None,
     cierre_estado: str | None = None,
     cierre_diferencia: str | None = None,
 ):
     ctx = await _ventas_context(
         session, cobrar_id=cobrar, descuento_id=descuento, metodo_pago_id=metodo_pago, hora_id=hora,
         editar_egreso_id=editar_egreso, editar_ingreso_id=editar_ingreso,
+        editar_reposicion_id=editar_reposicion,
         cierre_estado=cierre_estado, cierre_diferencia=cierre_diferencia,
     )
     return templates.TemplateResponse(request, "dashboard/ventas.html", ctx)
@@ -1840,6 +1910,48 @@ async def registrar_reposicion_caja(
     return RedirectResponse(next, status_code=303)
 
 
+@router.post("/movimientos/{movimiento_id}/editar-reposicion", response_class=HTMLResponse)
+async def editar_reposicion_caja(
+    request: Request,
+    movimiento_id: int,
+    session: dict = Depends(require_session),
+    monto: str = Form(""),
+    motivo: str = Form(""),
+    hora: str = Form(""),
+    next: str = Form("/dashboard/ventas#reposiciones-turno"),
+):
+    motivo = motivo.strip()
+    try:
+        monto_num = float(monto)
+    except ValueError:
+        monto_num = 0
+
+    if monto_num <= 0 or not motivo:
+        ctx = await _ventas_context(session, error="Completa el motivo y el monto (mayor a 0) de la reposición.")
+        return templates.TemplateResponse(request, "dashboard/ventas.html", ctx, status_code=400)
+
+    hora_dt = _parse_hora_local(hora) if session.get("role") == "admin" else None
+    anterior = await pool().fetchrow(
+        "SELECT * FROM movimientos_caja WHERE id = $1 AND tipo = 'reposicion'", movimiento_id
+    )
+    if anterior is None:
+        return RedirectResponse(next, status_code=303)
+    nuevo = await pool().fetchrow(
+        "UPDATE movimientos_caja SET monto = $1, motivo = $2, creado_en = COALESCE($3, creado_en) "
+        "WHERE id = $4 RETURNING *",
+        monto_num, motivo, hora_dt, movimiento_id,
+    )
+    asiento_actualizado = await _actualizar_reposicion_en_diario(anterior, nuevo)
+    await bitacora.registrar(
+        session, "Editó reposición de caja",
+        f"Movimiento #{movimiento_id}: antes Bs {float(anterior['monto']):.2f} — {anterior['motivo']}; "
+        f"ahora Bs {monto_num:.2f} — {motivo} "
+        + ("(asiento del Libro Diario actualizado)." if asiento_actualizado
+           else "(no se encontró su asiento en el Libro Diario — revísalo a mano)."),
+    )
+    return RedirectResponse(next, status_code=303)
+
+
 @router.post("/movimientos/{movimiento_id}/editar-ingreso", response_class=HTMLResponse)
 async def editar_ingreso_caja(
     request: Request,
@@ -1956,12 +2068,17 @@ async def eliminar_movimiento_caja(
     if movimiento:
         await pool().execute("DELETE FROM movimientos_caja WHERE id = $1", movimiento_id)
         if movimiento["tipo"] == "egreso":
-            await _eliminar_egreso_del_diario(movimiento)
+            asiento_borrado = await _eliminar_egreso_del_diario(movimiento)
+        else:
+            asiento_borrado = await _eliminar_asiento_movimiento_caja(movimiento)
         accion = {
             "ingreso": "Eliminó ingreso a caja",
             "reposicion": "Eliminó reposición de caja",
         }.get(movimiento["tipo"], "Eliminó egreso de caja")
         await bitacora.registrar(
-            session, accion, f"Movimiento #{movimiento_id}, Bs {movimiento['monto']:.2f} — {movimiento['motivo']}"
+            session, accion,
+            f"Movimiento #{movimiento_id}, Bs {movimiento['monto']:.2f} — {movimiento['motivo']} "
+            + ("(asiento del Libro Diario eliminado)." if asiento_borrado
+               else "(no se encontró asiento en el Libro Diario, o no generaba uno)."),
         )
     return RedirectResponse(next, status_code=303)
